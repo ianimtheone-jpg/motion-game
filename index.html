@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>우리집 운동회</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#12204a;font-family:"Malgun Gothic","Apple SD Gothic Neo",sans-serif;touch-action:none;user-select:none}
+  video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+  canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+  #intro{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+    background:linear-gradient(160deg,#2b6cf0,#7b3ff2);color:#fff;text-align:center;padding:24px;z-index:5}
+  #intro h1{font-size:clamp(34px,8vw,64px);margin:0}
+  #intro p{margin:0;font-size:clamp(15px,3.4vw,20px);line-height:1.6;max-width:560px}
+  #intro button{border:0;border-radius:999px;padding:16px 30px;font-size:clamp(17px,4vw,22px);font-weight:700;cursor:pointer;font-family:inherit}
+  #go{background:#ffd43b;color:#222}
+  #demo{background:rgba(255,255,255,.18);color:#fff}
+  #msg{min-height:1.6em;font-weight:700}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="intro">
+  <div style="font-size:64px">🏅</div>
+  <h1>우리집 운동회</h1>
+  <p>카메라 앞 2~3걸음 뒤에 서서 온몸이 보이게 해 주세요.<br>메뉴는 손을 버튼 위에 1초 올리면 선택돼요. 둘이 같이 해도 됩니다.</p>
+  <button id="go">📷 카메라 켜고 시작</button>
+  <button id="demo">🖱️ 카메라 없이 마우스로 해보기</button>
+  <p id="msg"></p>
+</div>
+
+<script type="module">
+const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d'), video = document.getElementById('v');
+const intro = document.getElementById('intro'), msg = document.getElementById('msg');
+let W = 0, H = 0, U = 0;
+let demo = false, landmarker = null, lastVT = -1;
+let people = [];
+const mouse = { x: 0, y: 0 }, keys = {};
+
+/* ---------- 소리 ---------- */
+let ac = null;
+function beep(f = 660, d = 0.1, type = 'sine', vol = 0.15) {
+  if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.value = f;
+  g.gain.setValueAtTime(vol, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + d);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + d);
+}
+
+/* ---------- 화면 크기 ---------- */
+let relayout = null;
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; U = Math.min(W, H);
+  cv.width = W * d; cv.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+  if (relayout) relayout();
+}
+addEventListener('resize', resize);
+
+/* ---------- 동작 인식 ---------- */
+function mapPt(lm) {
+  const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh);
+  return { x: W - (lm.x * vw * s + (W - vw * s) / 2), y: lm.y * vh * s + (H - vh * s) / 2 };
+}
+function readPose() {
+  if (demo) {
+    const shY = keys.up ? 0.28 : keys.down ? 0.56 : 0.4;
+    people = [{ hands: [{ x: mouse.x, y: mouse.y }], head: { x: mouse.x, y: mouse.y, r: U * 0.08 }, shY, torso: 0.25, sw: 100 }];
+    return;
+  }
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVT) return;
+  lastVT = video.currentTime;
+  let res;
+  try { res = landmarker.detectForVideo(video, performance.now()); } catch (e) { return; }
+  people = (res.landmarks || []).map(l => {
+    const vis = i => (l[i].visibility ?? 1) > 0.4;
+    const hands = [];
+    for (const [w, f] of [[15, 19], [16, 20]]) {
+      if (!vis(w)) continue;
+      const a = mapPt(l[w]), b = mapPt(l[f]);
+      hands.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    }
+    const s1 = mapPt(l[11]), s2 = mapPt(l[12]);
+    const sw = Math.hypot(s1.x - s2.x, s1.y - s2.y);
+    const n = mapPt(l[0]);
+    const shY = (l[11].y + l[12].y) / 2, hipY = (l[23].y + l[24].y) / 2;
+    return { hands, head: { x: n.x, y: n.y, r: Math.max(sw * 0.45, U * 0.06) }, shY, torso: Math.max(0.05, hipY - shY), sw, ok: vis(11) && vis(12) };
+  }).filter(p => p.ok !== false).sort((a, b) => b.sw - a.sw);
+}
+const allHands = () => people.flatMap(p => p.hands);
+
+/* ---------- 그리기 도구 ---------- */
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function text(s, x, y, size, color = '#fff', weight = 800, align = 'center') {
+  ctx.font = `${weight} ${size}px "Malgun Gothic","Apple SD Gothic Neo",sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round'; ctx.lineWidth = size * 0.16; ctx.strokeStyle = 'rgba(0,0,0,.45)';
+  ctx.strokeText(s, x, y); ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function emoji(e, x, y, size, rot = 0) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.font = `${size}px "Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#fff';
+  ctx.fillText(e, 0, size * 0.05); ctx.restore();
+}
+function drawBg() {
+  if (!demo && video.readyState >= 2) {
+    const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh);
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(12,24,70,.38)'; ctx.fillRect(0, 0, W, H);
+  } else {
+    const g = ctx.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, '#2b6cf0'); g.addColorStop(1, '#7b3ff2');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+}
+function drawHands() {
+  for (const h of allHands()) {
+    ctx.beginPath(); ctx.arc(h.x, h.y, U * 0.05, 0, 7);
+    ctx.fillStyle = 'rgba(255,212,59,.35)'; ctx.fill();
+    ctx.lineWidth = 4; ctx.strokeStyle = '#ffd43b'; ctx.stroke();
+    emoji('✋', h.x, h.y, U * 0.055);
+  }
+}
+
+/* ---------- 효과 ---------- */
+let fx = [];
+function burst(x, y, color, n = 12) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.28, v = U * (0.2 + Math.random() * 0.5);
+    fx.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.5, max: 0.5, color, size: U * (0.008 + Math.random() * 0.012) });
+  }
+}
+function popup(s, x, y, color = '#fff') { fx.push({ x, y, vx: 0, vy: -U * 0.15, life: 0.8, max: 0.8, text: s, color, size: U * 0.05 }); }
+function drawFx(dt) {
+  fx = fx.filter(p => (p.life -= dt) > 0);
+  for (const p of fx) {
+    p.x += p.vx * dt; p.y += p.vy * dt; if (!p.text) p.vy += U * 1.2 * dt;
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    if (p.text) text(p.text, p.x, p.y, p.size, p.color);
+    else { ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 7); ctx.fill(); }
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- 버튼 (손 올리기 / 터치) ---------- */
+let buttons = [], hoverOn = true;
+const inside = (p, b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+function setButtons(list) {
+  const old = Object.fromEntries(buttons.map(b => [b.id, b.dwell]));
+  buttons = list.map(b => ({ ...b, dwell: old[b.id] || 0 }));
+}
+function updateButtons(dt) {
+  if (!hoverOn) return;
+  const hs = allHands();
+  for (const b of buttons) {
+    if (b.noHover) continue;
+    const on = hs.some(h => inside(h, b));
+    b.dwell = Math.max(0, b.dwell + (on ? dt : -dt * 2));
+    if (b.dwell >= 1.1) { b.dwell = 0; beep(880, 0.12); b.action(); return; }
+  }
+}
+function drawButtons() {
+  for (const b of buttons) {
+    const r = Math.min(b.w, b.h) * 0.22;
+    ctx.save();
+    rr(b.x, b.y, b.w, b.h, r); ctx.fillStyle = b.color || 'rgba(255,255,255,.92)'; ctx.fill();
+    if (b.dwell > 0) {
+      ctx.clip(); ctx.fillStyle = 'rgba(255,212,59,.85)';
+      ctx.fillRect(b.x, b.y, b.w * Math.min(1, b.dwell / 1.1), b.h);
+    }
+    ctx.restore();
+    rr(b.x, b.y, b.w, b.h, r); ctx.lineWidth = 4; ctx.strokeStyle = '#fff'; ctx.stroke();
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    if (b.small) { text(b.label, cx, cy, b.h * 0.5, '#222', 800); continue; }
+    if (b.emoji && b.sub) {
+      emoji(b.emoji, cx, b.y + b.h * 0.3, b.h * 0.34);
+      ctx.font = `800 ${b.h * 0.17}px "Malgun Gothic",sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#1b2a5c'; ctx.fillText(b.label, cx, b.y + b.h * 0.62);
+      ctx.font = `600 ${b.h * 0.095}px "Malgun Gothic",sans-serif`; ctx.fillStyle = '#555';
+      ctx.fillText(b.sub, cx, b.y + b.h * 0.82, b.w * 0.9);
+    } else {
+      ctx.font = `800 ${b.h * 0.36}px "Malgun Gothic",sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#1b2a5c'; ctx.fillText((b.emoji ? b.emoji + ' ' : '') + b.label, cx, cy);
+    }
+  }
+}
+cv.addEventListener('pointermove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+cv.addEventListener('pointerdown', e => {
+  mouse.x = e.clientX; mouse.y = e.clientY;
+  const b = buttons.find(b => inside(mouse, b));
+  if (b) { beep(880, 0.12); b.action(); }
+});
+addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowUp') keys.up = true; if (e.code === 'ArrowDown') keys.down = true; });
+addEventListener('keyup', e => { if (e.code === 'Space' || e.code === 'ArrowUp') keys.up = false; if (e.code === 'ArrowDown') keys.down = false; });
+
+/* ---------- 게임 3종 ---------- */
+const FRUITS = ['🍎', '🍊', '🍉', '🍇', '🍓', '🍑', '🍍', '🥝'];
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+const GAMES = {
+  fruit: {
+    name: '과일 팡팡', emoji: '🍉', sub: '손으로 과일 치기 · 폭탄 조심', how: '손으로 과일을 쳐요! 💣 폭탄은 피하기', unit: '점',
+    init() { this.t = 60; this.score = 0; this.combo = 0; this.items = []; this.spawn = 0.4; this.over = false; this.flash = 0; },
+    update(dt) {
+      this.t -= dt; this.flash = Math.max(0, this.flash - dt);
+      if (this.t <= 0) { this.over = true; return; }
+      const G = H * 1.0;
+      this.spawn -= dt;
+      if (this.spawn <= 0) {
+        const prog = 1 - this.t / 60;
+        this.spawn = 0.75 - 0.4 * prog + Math.random() * 0.2;
+        const bomb = Math.random() < 0.16;
+        this.items.push({ x: W * (0.15 + Math.random() * 0.7), y: H + U * 0.08, vx: (Math.random() - 0.5) * W * 0.25,
+          vy: -Math.sqrt(2 * G * H * (0.5 + Math.random() * 0.3)), e: bomb ? '💣' : pick(FRUITS), bomb, rot: 0, vr: (Math.random() - 0.5) * 4 });
+      }
+      const hs = allHands();
+      for (const it of this.items) {
+        it.vy += G * dt; it.x += it.vx * dt; it.y += it.vy * dt; it.rot += it.vr * dt;
+        if (hs.some(h => Math.hypot(h.x - it.x, h.y - it.y) < U * 0.11)) {
+          it.dead = true;
+          if (it.bomb) { this.score = Math.max(0, this.score - 30); this.combo = 0; this.flash = 0.35; beep(110, 0.4, 'sawtooth', 0.2); burst(it.x, it.y, '#444', 20); popup('-30', it.x, it.y, '#ff6b6b'); }
+          else { this.combo++; const pt = 10 + Math.min(20, Math.floor(this.combo / 3) * 5); this.score += pt; beep(520 + Math.min(this.combo, 12) * 40, 0.09); burst(it.x, it.y, pick(['#ff6b6b', '#ffd43b', '#69db7c', '#ff922b'])); popup('+' + pt, it.x, it.y, '#ffd43b'); }
+        } else if (it.y > H + U * 0.2 && it.vy > 0) { it.dead = true; if (!it.bomb) this.combo = 0; }
+      }
+      this.items = this.items.filter(i => !i.dead);
+    },
+    draw() {
+      for (const it of this.items) emoji(it.e, it.x, it.y, U * 0.13, it.rot);
+      if (this.combo >= 3) text(this.combo + ' 콤보!', W / 2, H * 0.16, U * 0.05, '#ffd43b');
+      if (this.flash > 0) { ctx.fillStyle = `rgba(255,0,0,${this.flash})`; ctx.fillRect(0, 0, W, H); }
+    },
+    hud() { return '⏱ ' + Math.ceil(this.t); }
+  },
+
+  jump: {
+    name: '허들 점프', emoji: '🏃', sub: '점프로 넘고 · 숙여서 피하기', how: '주황 허들은 점프! 보라 막대는 숙이기!', unit: '개',
+    init() { this.score = 0; this.lives = 3; this.obs = []; this.spawn = 1.5; this.base = null; this.jt = 0; this.duckT = 0; this.prev = 'stand'; this.state = 'stand'; this.over = false; this.hurt = 0; this.run = 0; },
+    track(dt) {
+      const p = people[0]; if (!p) { this.state = 'stand'; return; }
+      if (this.base === null) this.base = p.shY;
+      const diff = (this.base - p.shY) / p.torso;
+      this.state = diff > 0.22 ? 'jump' : diff < -0.4 ? 'duck' : 'stand';
+      if (Math.abs(diff) < 0.12) this.base += (p.shY - this.base) * Math.min(1, dt * 1.5);
+    },
+    update(dt) {
+      this.track(dt); this.run += dt; this.hurt = Math.max(0, this.hurt - dt);
+      if (this.state === 'jump' && this.prev !== 'jump' && this.jt <= 0) { this.jt = 0.65; beep(700, 0.12); }
+      this.prev = this.state;
+      this.jt = Math.max(0, this.jt - dt);
+      this.duckT = this.state === 'duck' ? 0.25 : Math.max(0, this.duckT - dt);
+      const ax = W * 0.22, v = Math.min(W * 0.75, W * (0.38 + 0.012 * this.score));
+      this.spawn -= dt;
+      if (this.spawn <= 0) {
+        this.spawn = 1.9 - Math.min(0.8, this.score * 0.04) + Math.random() * 0.6;
+        this.obs.push({ x: W + U * 0.1, high: Math.random() < 0.4 });
+      }
+      for (const o of this.obs) {
+        const px = o.x; o.x -= v * dt;
+        if (!o.done && px > ax && o.x <= ax) {
+          o.done = true;
+          const ok = o.high ? this.duckT > 0 : this.jt > 0;
+          if (ok) { this.score++; beep(900, 0.08); popup('통과!', ax, H * 0.5, '#69db7c'); }
+          else { this.lives--; this.hurt = 0.4; beep(120, 0.3, 'sawtooth', 0.2); popup('쿵!', ax, H * 0.5, '#ff6b6b'); if (this.lives <= 0) this.over = true; }
+        }
+      }
+      this.obs = this.obs.filter(o => o.x > -U * 0.2);
+    },
+    draw() {
+      const gy = H * 0.82, ax = W * 0.22, s = U * 0.14;
+      ctx.fillStyle = 'rgba(46,160,90,.85)'; ctx.fillRect(0, gy, W, H - gy);
+      ctx.fillStyle = 'rgba(255,255,255,.5)';
+      for (let i = 0; i < 12; i++) { const x = ((i * W / 8 - this.run * W * 0.4) % (W * 1.5) + W * 1.5) % (W * 1.5) - W * 0.1; ctx.fillRect(x, gy + U * 0.03, U * 0.08, U * 0.012); }
+      for (const o of this.obs) {
+        if (o.high) {
+          const bottom = gy - s * 0.85;
+          rr(o.x - s * 0.18, bottom - H * 0.5, s * 0.36, H * 0.5, 8); ctx.fillStyle = '#9b5de5'; ctx.fill();
+          rr(o.x - s * 0.5, bottom - s * 0.22, s, s * 0.22, 8); ctx.fillStyle = '#c77dff'; ctx.fill();
+          text('숙여!', o.x, bottom - s * 0.5, s * 0.26, '#fff');
+        } else {
+          rr(o.x - s * 0.3, gy - s * 0.55, s * 0.6, s * 0.55, 8); ctx.fillStyle = '#ff922b'; ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.fillRect(o.x - s * 0.3, gy - s * 0.38, s * 0.6, s * 0.1);
+          text('점프!', o.x, gy - s * 0.8, s * 0.26, '#fff');
+        }
+      }
+      const duck = this.duckT > 0, bh = duck ? s * 0.6 : s * 1.15, bw = duck ? s * 1.1 : s * 0.85;
+      const jy = this.jt > 0 ? Math.sin(Math.PI * (1 - this.jt / 0.65)) * U * 0.24 : 0;
+      const by = gy - bh - jy;
+      ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.beginPath(); ctx.ellipse(ax, gy + 4, bw * 0.5, s * 0.08, 0, 0, 7); ctx.fill();
+      rr(ax - bw / 2, by, bw, bh, bw * 0.45); ctx.fillStyle = this.hurt > 0 ? '#ff6b6b' : '#ffd43b'; ctx.fill();
+      ctx.lineWidth = 4; ctx.strokeStyle = '#fff'; ctx.stroke();
+      ctx.fillStyle = '#222';
+      ctx.beginPath(); ctx.arc(ax + bw * 0.08, by + bh * 0.35, s * 0.06, 0, 7); ctx.arc(ax + bw * 0.3, by + bh * 0.35, s * 0.06, 0, 7); ctx.fill();
+      ctx.lineWidth = 3; ctx.strokeStyle = '#222'; ctx.beginPath(); ctx.arc(ax + bw * 0.19, by + bh * 0.5, s * 0.1, 0.2, 2.9); ctx.stroke();
+      if (!people.length) text('카메라에 몸이 보이게 서 주세요', W / 2, H * 0.3, U * 0.045);
+      else if (this.state !== 'stand') text(this.state === 'jump' ? '⬆ 점프' : '⬇ 숙이기', W / 2, H * 0.2, U * 0.05, '#ffd43b');
+    },
+    hud() { return '❤️'.repeat(Math.max(0, this.lives)); }
+  },
+
+  head: {
+    name: '헤딩 통통', emoji: '⚽', sub: '머리로 공 튕기기', how: '머리로 공을 계속 튕겨요! 떨어뜨리면 ❤️ 감소', unit: '번',
+    init() { this.score = 0; this.lives = 3; this.over = false; this.cool = 0; this.reset(1.0); },
+    reset(wait) { this.ball = { x: W * (0.3 + Math.random() * 0.4), y: -U * 0.1, vx: 0, vy: 0, rot: 0 }; this.wait = wait; },
+    update(dt) {
+      if (this.wait > 0) { this.wait -= dt; return; }
+      const b = this.ball, r = U * 0.075, G = Math.min(H * 1.5, H * (0.8 + 0.012 * this.score));
+      b.vy += G * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.rot += b.vx / r * dt;
+      if (b.x < r) { b.x = r; b.vx = Math.abs(b.vx); } if (b.x > W - r) { b.x = W - r; b.vx = -Math.abs(b.vx); }
+      this.cool = Math.max(0, this.cool - dt);
+      if (this.cool <= 0 && b.vy > -50) for (const p of people) {
+        const h = p.head, d = Math.hypot(b.x - h.x, b.y - h.y);
+        if (d < r + h.r && b.y < h.y + h.r * 0.5) {
+          b.vy = -Math.sqrt(2 * G * H * 0.55); b.vx = (b.x - h.x) / (r + h.r) * W * 0.45;
+          this.score++; this.cool = 0.25; beep(440 + Math.min(this.score, 20) * 25, 0.1, 'triangle');
+          burst(b.x, b.y + r, '#fff', 8); popup('' + this.score, b.x, b.y - r, '#ffd43b'); break;
+        }
+      }
+      if (b.y > H + r * 2) { this.lives--; beep(120, 0.3, 'sawtooth', 0.2); if (this.lives <= 0) this.over = true; else this.reset(0.8); }
+    },
+    draw() {
+      for (const p of people) {
+        ctx.beginPath(); ctx.arc(p.head.x, p.head.y, p.head.r, 0, 7);
+        ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,212,59,.9)'; ctx.setLineDash([10, 8]); ctx.stroke(); ctx.setLineDash([]);
+      }
+      if (!people.length) text('카메라에 얼굴이 보이게 서 주세요', W / 2, H * 0.3, U * 0.045);
+      emoji('⚽', this.ball.x, this.ball.y, U * 0.15, this.ball.rot);
+    },
+    hud() { return '❤️'.repeat(Math.max(0, this.lives)); }
+  }
+};
+
+/* ---------- 장면 ---------- */
+let scene = 'menu', game = null, gameId = '', countT = 0, resultT = 0, isBest = false;
+const best = id => +(localStorage.getItem('best_' + id) || 0);
+const exitBtn = () => ({ id: 'exit', small: true, noHover: true, label: '✕', x: W - U * 0.11, y: U * 0.03, w: U * 0.08, h: U * 0.08, action: goMenu });
+
+function goMenu() {
+  scene = 'menu'; game = null; fx = [];
+  relayout = () => {
+    const ids = Object.keys(GAMES), land = W > H;
+    setButtons(ids.map((id, i) => {
+      const g = GAMES[id];
+      const w = land ? Math.min(W * 0.27, 340) : W * 0.84, h = land ? Math.min(H * 0.4, w * 0.85) : H * 0.2;
+      const gap = land ? W * 0.03 : H * 0.025;
+      const x = land ? W / 2 - (w * 3 + gap * 2) / 2 + i * (w + gap) : (W - w) / 2;
+      const y = land ? H * 0.3 : H * 0.2 + i * (h + gap);
+      return { id, emoji: g.emoji, label: g.name, sub: g.sub + (best(id) ? ` · 최고 ${best(id)}${g.unit}` : ''), x, y, w, h, action: () => startGame(id) };
+    }));
+  };
+  relayout();
+}
+function startGame(id) {
+  gameId = id; game = GAMES[id]; game.init(); scene = 'count'; countT = 3.6; fx = [];
+  relayout = () => setButtons([exitBtn()]); relayout();
+}
+function finish() {
+  scene = 'result'; resultT = 0;
+  isBest = game.score > best(gameId);
+  if (isBest) localStorage.setItem('best_' + gameId, game.score);
+  beep(660, 0.15); setTimeout(() => beep(880, 0.25), 160);
+  relayout = () => {
+    const w = Math.min(W * 0.38, 300), h = U * 0.14, gap = W * 0.04, y = H * 0.62;
+    setButtons([
+      { id: 'again', emoji: '🔁', label: '다시 하기', x: W / 2 - w - gap / 2, y, w, h, action: () => startGame(gameId) },
+      { id: 'menu', emoji: '🏠', label: '메뉴로', x: W / 2 + gap / 2, y, w, h, action: goMenu }
+    ]);
+  };
+  relayout();
+}
+
+let last = 0;
+function frame(t) {
+  const dt = Math.min(0.05, (t - last) / 1000 || 0); last = t;
+  readPose(); drawBg();
+  hoverOn = true;
+
+  if (scene === 'menu') {
+    text('🏅 우리집 운동회', W / 2, H * 0.1, U * 0.075);
+    text('손을 버튼 위에 1초 올리거나 눌러서 고르세요', W / 2, H * (W > H ? 0.2 : 0.155), U * 0.032, '#fff', 600);
+  } else if (scene === 'count') {
+    countT -= dt; if (game.track) game.track(dt);
+    emoji(game.emoji, W / 2, H * 0.22, U * 0.16);
+    text(game.name, W / 2, H * 0.38, U * 0.075);
+    text(game.how, W / 2, H * 0.48, U * 0.036, '#ffd43b', 700);
+    const n = Math.ceil(countT - 0.6);
+    text(n > 0 ? '' + n : '시작!', W / 2, H * 0.68, U * 0.2, '#fff');
+    if (countT <= 0) { scene = 'play'; beep(990, 0.2); }
+  } else if (scene === 'play') {
+    game.update(dt); game.draw();
+    text(`${game.score}${game.unit}`, U * 0.04, U * 0.07, U * 0.06, '#fff', 800, 'left');
+    text(game.hud(), W / 2, U * 0.07, U * 0.05);
+    if (game.over) finish();
+  } else if (scene === 'result') {
+    resultT += dt; hoverOn = resultT > 1;
+    ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.fillRect(0, 0, W, H);
+    text(game.name + ' 끝!', W / 2, H * 0.2, U * 0.06);
+    text(`${game.score}${game.unit}`, W / 2, H * 0.38, U * 0.18, '#ffd43b');
+    text(isBest ? '🎉 최고 기록!' : `최고 기록 ${best(gameId)}${game.unit}`, W / 2, H * 0.53, U * 0.045);
+  }
+
+  updateButtons(dt); drawButtons(); drawFx(dt); drawHands();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- 시작 ---------- */
+function begin() { intro.style.display = 'none'; resize(); goMenu(); requestAnimationFrame(frame); }
+function initAudio() { try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); ac.resume(); } catch (e) {} }
+
+document.getElementById('demo').onclick = () => { initAudio(); demo = true; begin(); };
+document.getElementById('go').onclick = async () => {
+  initAudio();
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('nocam');
+    msg.textContent = '카메라 켜는 중…';
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = stream; await video.play();
+    msg.textContent = '동작 인식 준비 중… (처음엔 10초쯤 걸려요)';
+    const { PoseLandmarker, FilesetResolver } = await import(MP + '/vision_bundle.mjs');
+    const fileset = await FilesetResolver.forVisionTasks(MP + '/wasm');
+    const make = delegate => PoseLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: 'VIDEO', numPoses: 2 });
+    try { landmarker = await make('GPU'); } catch (e) { landmarker = await make('CPU'); }
+    begin();
+  } catch (e) {
+    console.error(e);
+    msg.textContent = e.name === 'NotAllowedError' ? '카메라 권한이 거부됐어요. 주소창의 카메라 아이콘에서 허용해 주세요.'
+      : e.name === 'NotFoundError' || e.message === 'nocam' ? '카메라를 찾지 못했어요. 폰에서는 https 주소로 열어야 해요.'
+      : '준비 중 문제가 생겼어요: ' + (e.message || e.name);
+  }
+};
+resize();
+</script>
+</body>
+</html>
